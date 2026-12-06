@@ -31,7 +31,7 @@ dialog{border:1px solid var(--border);border-radius:12px;padding:18px;max-width:
 <button data-action="join">改行をつなぐ</button>
 <button data-action="bold">太字</button>
 <button data-action="bullet">箇条書き</button>
-<span class="spacer"></span><button id="protect">保護</button><button id="feedback">要望を書く</button>
+<span class="spacer"></span><button id="driveConnect" hidden>Google Drive に接続</button><button id="driveToggle" hidden>このタブを同期</button><button id="drivePull" hidden>今すぐ同期</button><button id="protect">保護</button><button id="feedback">要望を書く</button>
 </div>
 <div class="paper"><aside id="gutter" aria-label="行番号"></aside><textarea id="memo" wrap="off" spellcheck="false" aria-label="メモ本文" placeholder="入力するか、テキストを貼り付け"></textarea></div>
 <footer><span id="status" role="status"></span><span id="meta"></span></footer>
@@ -57,8 +57,8 @@ const title = (note, i) => {
   return name.length ? name.slice(0,20).join('') + (name.length > 20 ? '…' : '') : 'メモ ' + (i+1);
 };
 function save() {
-  try { localStorage.setItem(key, JSON.stringify({notes,current})); }
-  catch { byId('storage').textContent = '保存できません'; }
+  try { localStorage.setItem(key, JSON.stringify({notes,current})); return true; }
+  catch { byId('storage').textContent = '保存できません'; return false; }
 }
 let messageTimer;
 function message(text) {
@@ -81,21 +81,22 @@ function drawTabs() {
     const item = document.createElement('div');
     item.className = i === current ? 'tab active' : 'tab';
     const name = title(note,i);
-    const choose = button((note.locked ? '🔒 ' : '') + name, () => open(i));
+    const choose = button((note.locked ? '🔒 ' : '') + (note.drive ? '☁ ' : '') + name, () => open(i));
     if (i === current) choose.setAttribute('aria-current','true');
     const close = button('×', () => {
-      if (notes.length === 1 || note.locked || (note.text && !confirm('「' + name + '」のメモを削除しますか？'))) return;
+      if (notes.length === 1 || note.locked || note.drive || (note.text && !confirm('「' + name + '」のメモを削除しますか？'))) return;
       notes.splice(i,1);
       open(i < current ? current-1 : Math.min(current,notes.length-1));
     },name + ' を閉じる');
-    close.disabled = !!note.locked || notes.length === 1;
+    close.disabled = !!note.locked || !!note.drive || notes.length === 1;
+    if (note.drive) close.title = '閉じるには、このタブの同期を解除してください';
     item.append(choose,close);
     tabs.append(item);
   });
   tabs.append(button('＋', () => add(''), '新しいメモ'));
   tabs.scrollLeft = tabScroll;
 }
-function open(i) {
+function open(i,focus = true) {
   current = i;
   memo.value = active().text;
   memo.readOnly = !!active().locked;
@@ -105,7 +106,8 @@ function open(i) {
   drawTabs();
   drawLines();
   refresh();
-  memo.focus();
+  paintDrive();
+  if (focus) memo.focus();
 }
 function add(text) { notes.push({text,locked:false}); open(notes.length-1); }
 const format = {
@@ -185,6 +187,7 @@ function drawLines() {
 memo.addEventListener('input', () => {
   active().text = memo.value;
   save();
+  queueDrive();
   drawTabs();
   drawLines();
   refresh();
@@ -204,7 +207,7 @@ byId('lineDate').onclick = () => {
   const date = now.getFullYear() + '/' + two(now.getMonth()+1) + '/' + two(now.getDate());
   replace(rowRange[0],rowRange[0],date + ' ' + two(now.getHours()) + ':' + two(now.getMinutes()) + (rowRange[0] < rowRange[1] ? ' ' : ''));
 };
-byId('protect').onclick = () => { active().locked = !active().locked; open(current); };
+byId('protect').onclick = () => { active().locked = !active().locked; open(current); queueDrive(); };
 byId('feedback').onclick = () => {
   const heading = 'すぐメモ Web版の修正・機能追加要望\n\n変更してほしいこと：';
   add(heading + '\n\n現在の動作（不具合の場合、再現手順も）：\n\n期待する動作：\n\n入力例（任意）：\n');
@@ -220,6 +223,272 @@ byId('copy').onclick = async () => {
     message(document.execCommand('copy') ? 'コピーしました' : 'Ctrl+C または端末のコピー操作を使ってください');
   }
 };
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+const oauthClientId = '251227512153-pk088j844fjn7ov3bg7tfmk722m7nbgv.apps.googleusercontent.com'; // Public OAuth web client ID. An empty value leaves sync disabled.
+const driveOrigin = 'https://memo.satotka.net';
+const MAX_SYNC_TEXT = 1048576;
+let driveSession = null, driveTask = null, driveTimer;
+const driveButton = byId('driveConnect'), syncButton = byId('driveToggle'), pullButton = byId('drivePull');
+let syncIndex = {ignored:{}, conflicts:{}};
+try {
+  const savedIndex = JSON.parse(localStorage.getItem('sugumemo.drive.v1'));
+  if (savedIndex?.ignored && savedIndex?.conflicts) syncIndex = savedIndex;
+} catch {}
+function storeSyncIndex() {
+  localStorage.setItem('sugumemo.drive.v1', JSON.stringify(syncIndex));
+}
+function paintDrive() {
+  const configured = location.origin === driveOrigin && Boolean(oauthClientId);
+  driveButton.hidden = !configured;
+  driveButton.textContent = driveSession ? 'Google 接続を解除' : 'Google Drive に接続';
+  driveButton.disabled = Boolean(driveTask);
+  const linked = active().drive;
+  syncButton.hidden = !driveSession;
+  syncButton.disabled = Boolean(driveTask) || Boolean(linked && linked.account !== driveSession?.account);
+  syncButton.textContent = linked ? 'このタブの同期を解除' : 'このタブを同期';
+  pullButton.hidden = !driveSession;
+  pullButton.disabled = Boolean(driveTask);
+}
+async function driveRequest(path, options = {}) {
+  if (!driveSession) throw Error('Google Drive に接続してください');
+  const token = driveSession.token;
+  const url = new URL(path, 'https://www.googleapis.com');
+  if (url.origin !== 'https://www.googleapis.com') throw Error('同期 URL が不正です');
+  const response = await fetch(url, {
+    ...options, redirect:'error', signal:AbortSignal.timeout(20000),
+    headers:{...options.headers, Authorization:'Bearer ' + token}
+  });
+  if (response.status === 401) {
+    driveSession = null;
+    paintDrive();
+    throw Error('Google Drive の接続期限が切れました。再接続してください');
+  }
+  if (!response.ok) throw Error('Google Drive と通信できませんでした（' + response.status + '）');
+  return response.json();
+}
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const driveProps = 'files(id,appProperties),nextPageToken';
+async function listRevisions() {
+  const files = new Map();
+  let pageToken;
+  do {
+    const params = new URLSearchParams({
+      spaces:'appDataFolder', q:"trashed = false and appProperties has { key='format' and value='sugumemo-v1' }",
+      fields:driveProps, pageSize:'1000'
+    });
+    if (pageToken) params.set('pageToken',pageToken);
+    const result = await driveRequest('/drive/v3/files?' + params);
+    for (const file of result.files || []) {
+      const props = file.appProperties;
+      if (props && uuid.test(props.note) && uuid.test(props.revision) && (!props.parent || uuid.test(props.parent)))
+        files.set(props.revision,{file:file.id,note:props.note,revision:props.revision,parent:props.parent || ''});
+    }
+    pageToken = result.nextPageToken;
+  } while (pageToken);
+  return [...files.values()];
+}
+function revisionHeads(revisions) {
+  const parents = new Set(revisions.filter(item => item.parent).map(item => item.note + '/' + item.parent));
+  const notes = new Map();
+  for (const version of revisions) {
+    if (parents.has(version.note + '/' + version.revision)) continue;
+    if (!notes.has(version.note)) notes.set(version.note,[]);
+    notes.get(version.note).push(version);
+  }
+  return notes;
+}
+async function readRevision(version) {
+  const body = await driveRequest('/drive/v3/files/' + encodeURIComponent(version.file) + '?alt=media');
+  if (body.format !== 'sugumemo-v1' || body.note !== version.note || body.revision !== version.revision ||
+      typeof body.locked !== 'boolean' || typeof body.text !== 'string' || body.text.length > MAX_SYNC_TEXT)
+    throw Error('同期データを読み込めませんでした');
+  return body;
+}
+async function writeRevision(version) {
+  const boundary = 'SuguMemo' + crypto.randomUUID();
+  const metadata = {
+    name:version.revision + '.json', parents:['appDataFolder'], mimeType:'application/json',
+    appProperties:{format:'sugumemo-v1',note:version.note,revision:version.revision}
+  };
+  if (version.parent) metadata.appProperties.parent = version.parent;
+  const multipart = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+    JSON.stringify(metadata) + '\r\n--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+    JSON.stringify(version) + '\r\n--' + boundary + '--\r\n';
+  return driveRequest('/upload/drive/v3/files?uploadType=multipart&fields=id', {
+    method:'POST', headers:{'Content-Type':'multipart/related; boundary=' + boundary},body:multipart
+  });
+}
+function sameMemo(note, snapshot) {
+  return snapshot && note.text === snapshot.text && Boolean(note.locked) === snapshot.locked;
+}
+function linkedMemo(body, account) {
+  return {
+    text:body.text,locked:body.locked,drive:{account,id:body.note,head:body.revision,
+      base:{text:body.text,locked:body.locked}}
+  };
+}
+function acceptRevision(note, body) {
+  note.text = body.text;
+  note.locked = body.locked;
+  note.drive.head = body.revision;
+  note.drive.base = {text:body.text,locked:body.locked};
+}
+function storeConflict(account, body) {
+  const key = account + '/' + body.revision;
+  if (syncIndex.conflicts[key]) return;
+  notes.push({text:'競合コピー\n\n' + body.text,locked:false});
+  if (!save()) {
+    notes.pop();
+    throw Error('競合コピーをブラウザーに保存できません');
+  }
+  syncIndex.conflicts[key] = true;
+  storeSyncIndex();
+}
+async function reconcileDrive() {
+  const account = driveSession.account;
+  const revisions = await listRevisions();
+  const known = new Map(revisions.map(item => [item.revision,item]));
+  const descendsFrom = (version, root) => {
+    for (let depth = 0; version?.parent && depth < revisions.length; depth++) {
+      if (version.parent === root) return true;
+      version = known.get(version.parent);
+    }
+    return false;
+  };
+  const heads = revisionHeads(revisions);
+  for (const note of [...notes]) {
+    const link = note.drive;
+    if (!link || link.account !== account) continue;
+    const remote = heads.get(link.id) || [];
+    heads.delete(link.id);
+    if (link.pending) {
+      if (!known.has(link.pending.revision)) await writeRevision(link.pending);
+      link.head = link.pending.revision;
+      link.base = {text:link.pending.text,locked:link.pending.locked};
+      const parent = link.pending.parent;
+      delete link.pending;
+      const oldHead = remote.findIndex(item => item.revision === parent);
+      if (oldHead !== -1) remote.splice(oldHead,1);
+      save();
+    }
+    const currentIsRemoteHead = remote.some(item => item.revision === link.head);
+    const preferred = !currentIsRemoteHead && remote.find(item => descendsFrom(item,link.head));
+    if (preferred && sameMemo(note,link.base)) {
+      const body = await readRevision(preferred);
+      if (sameMemo(note,link.base) && notes.includes(note)) acceptRevision(note,body);
+    }
+    for (const item of remote) {
+      if (item.revision === link.head || descendsFrom(known.get(link.head),item.revision) ||
+          syncIndex.conflicts[account + '/' + item.revision]) continue;
+      storeConflict(account,await readRevision(item));
+    }
+    if (!notes.includes(note) || note.drive !== link) continue;
+    if (!sameMemo(note,link.base)) {
+      if (note.text.length > MAX_SYNC_TEXT) throw Error('このメモは同期できる文字数を超えています');
+      link.pending = {format:'sugumemo-v1',note:link.id,revision:crypto.randomUUID(),parent:link.head,
+        text:note.text,locked:Boolean(note.locked)};
+      if (!save()) { delete link.pending; throw Error('同期前にメモを保存できません'); }
+      await writeRevision(link.pending);
+      link.head = link.pending.revision;
+      link.base = {text:link.pending.text,locked:link.pending.locked};
+      delete link.pending;
+      save();
+    }
+  }
+  for (const [id, versions] of heads) {
+    if (syncIndex.ignored[account + '/' + id] || notes.some(note => note.drive?.account === account && note.drive.id === id)) continue;
+    versions.sort((a,b) => a.revision.localeCompare(b.revision));
+    notes.push(linkedMemo(await readRevision(versions[0]),account));
+    for (const version of versions.slice(1)) storeConflict(account,await readRevision(version));
+  }
+  save();
+  if (memo.value !== active().text || memo.readOnly !== Boolean(active().locked)) open(current,false);
+  else drawTabs();
+}
+function runDrive() {
+  if (!driveSession || driveTask) return;
+  const work = async () => {
+    if (!driveSession) return;
+    if (navigator.onLine === false) throw Error('オフラインのため、メモはこのブラウザーに保存しました');
+    await reconcileDrive();
+    message('Google Drive と同期しました');
+  };
+  driveTask = Promise.resolve().then(work).catch(error => message(error.message)).finally(() => {
+    driveTask = null;
+    paintDrive();
+  });
+  paintDrive();
+}
+function queueDrive() {
+  if (!driveSession || active().drive?.account !== driveSession.account) return;
+  clearTimeout(driveTimer);
+  driveTimer = setTimeout(runDrive,1500);
+}
+driveButton.onclick = () => {
+  if (driveSession) {
+    driveSession = null;
+    clearTimeout(driveTimer);
+    paintDrive();
+    message('Google Drive の接続を解除しました');
+    return;
+  }
+  if (!window.google?.accounts?.oauth2) { message('Google のログイン画面を読み込んでいます'); return; }
+  const client = google.accounts.oauth2.initTokenClient({
+    client_id:oauthClientId, scope:DRIVE_SCOPE,
+    error_callback:() => message('Google のログイン画面を開けませんでした'),
+    callback:async credentials => {
+      if (credentials.error || !credentials.access_token ||
+          !google.accounts.oauth2.hasGrantedAllScopes(credentials,DRIVE_SCOPE)) {
+        message('Google Drive の同期権限を確認できませんでした');
+        return;
+      }
+      driveSession = {token:credentials.access_token,account:''};
+      driveTask = Promise.resolve();
+      paintDrive();
+      try {
+        const profile = await driveRequest('/drive/v3/about?fields=user(permissionId)');
+        if (!profile.user?.permissionId) throw Error('Google アカウントを確認できませんでした');
+        driveSession.account = profile.user.permissionId;
+      } catch (error) {
+        driveSession = null;
+        message(error.message);
+      } finally {
+        driveTask = null;
+        paintDrive();
+      }
+      if (driveSession) runDrive();
+    }
+  });
+  client.requestAccessToken({prompt:'select_account'});
+};
+syncButton.onclick = () => {
+  if (!driveSession || driveTask) return;
+  const note = active(), account = driveSession.account;
+  if (note.drive) {
+    if (note.drive.account !== account) return;
+    if (!confirm('このタブの同期を解除しますか？ Google Drive に保存済みのコピーは残ります。')) return;
+    syncIndex.ignored[account + '/' + note.drive.id] = true;
+    storeSyncIndex();
+    delete note.drive;
+    save();
+    drawTabs();
+    paintDrive();
+    return;
+  }
+  note.drive = {account,id:crypto.randomUUID(),head:'',base:null};
+  if (!save()) { delete note.drive; message('同期前にメモを保存できません'); return; }
+  drawTabs();
+  runDrive();
+};
+pullButton.onclick = runDrive;
+window.addEventListener('online',runDrive);
+document.addEventListener('visibilitychange',() => { if (!document.hidden) runDrive(); });
+if (location.origin === driveOrigin && oauthClientId) {
+  const script = document.createElement('script');
+  script.src = 'https://accounts.google.com/gsi/client';
+  script.async = true;
+  document.head.append(script);
+}
 open(current);
 </script>
 </html>
