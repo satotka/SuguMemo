@@ -232,8 +232,9 @@ byId('copy').onclick = async () => {
   }
 };
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
-const oauthClientId = '251227512153-pk088j844fjn7ov3bg7tfmk722m7nbgv.apps.googleusercontent.com'; // Public OAuth web client ID. An empty value leaves sync disabled.
+const oauthClientId = '224304651017-7oje2dino19kbdifq624btld8hbm8l1r.apps.googleusercontent.com'; // Public OAuth web client ID. An empty value leaves sync disabled.
 const driveOrigin = 'https://memo.satotka.net';
+const driveProject = oauthClientId.split('-')[0];
 const MAX_SYNC_TEXT = 1048576;
 let driveSession = null, driveTask = null, driveTimer;
 let googleScriptFailed = false, signInAttempt = 0, signInTimer;
@@ -338,7 +339,7 @@ function sameMemo(note, base) {
     Boolean(note.deleted) === Boolean(base.deleted);
 }
 function linkedMemo(body, account) {
-  return {...snapshot(body),drive:{account,id:body.note,head:body.revision,base:snapshot(body)}};
+  return {...snapshot(body),drive:{account,project:driveProject,id:body.note,head:body.revision,base:snapshot(body)}};
 }
 function removeLocal(note) {
   const index = notes.indexOf(note);
@@ -417,9 +418,18 @@ async function reconcileDrive() {
   let deferred = false;
   for (const note of [...notes,...removedNotes]) {
     if (!notes.includes(note) && !removedNotes.includes(note)) continue;
-    if (!note.drive && !note.placeholder) note.drive = {account,id:crypto.randomUUID(),head:'',base:null};
+    if (!note.drive && !note.placeholder)
+      note.drive = {account,project:driveProject,id:crypto.randomUUID(),head:'',base:null};
     const link = note.drive;
     if (!link || link.account !== account) continue;
+    if (link.project !== driveProject) {
+      if (note.deleted) continue;
+      // Keep the note identity, but start a new revision history in the new project.
+      link.project = driveProject;
+      link.head = '';
+      link.base = null;
+      delete link.pending;
+    }
     if (note.text.length > MAX_SYNC_TEXT) {
       message('文字数の上限を超えたメモは、このブラウザーに保存しました');
       continue;
@@ -434,7 +444,7 @@ async function reconcileDrive() {
       const body = await readRevision(next);
       const currentHead = remote.find(item => item.revision === link.head);
       const sibling = Boolean(currentHead) || !descendsFrom(next,link.head);
-      if (sameMemo(note,body) && !sibling) {
+      if (sameMemo(note,body) && (!sibling || !link.head)) {
         delete link.pending;
         acceptRevision(note,body);
         continue;
