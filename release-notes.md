@@ -1,0 +1,2 @@
+- Windows版に Google Drive の接続・解除を追加しました。初回は Google Cloud で作成したデスクトップ用 OAuth 設定の JSON を指定し、ブラウザーで認証します。
+- 接続時に Google Drive のアプリ専用領域へアクセスできることを確認します。Windows版とWeb版のメモの自動同期はこのリリースには含まれません。
