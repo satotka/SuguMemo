@@ -32,13 +32,14 @@ dialog{border:1px solid var(--border);border-radius:12px;padding:18px;max-width:
 <button data-action="join">改行をつなぐ</button>
 <button data-action="bold">太字</button>
 <button data-action="bullet">箇条書き</button>
-<span class="spacer"></span><button id="driveConnect" hidden>Google Drive に接続</button><button id="driveToggle" hidden>このタブを同期</button><button id="drivePull" hidden>今すぐ同期</button><button id="protect">保護</button><button id="feedback">要望を書く</button>
+<span class="spacer"></span><button id="driveConnect" hidden>Google Drive に接続</button><button id="protect">保護</button><button id="feedback">要望を書く</button>
 </div>
 <div id="driveNotice" hidden><span id="driveStatus" role="status"></span><a id="driveExternal" href="https://memo.satotka.net/" target="_blank" rel="noopener" hidden>通常のブラウザーで開く（memo.satotka.net）</a></div>
 <div class="paper"><aside id="gutter" aria-label="行番号"></aside><textarea id="memo" wrap="off" spellcheck="false" aria-label="メモ本文" placeholder="入力するか、テキストを貼り付け"></textarea></div>
 <footer><span id="status" role="status"></span><span id="meta"></span></footer>
 </section>
 </main>
+<dialog id="driveConflict" aria-labelledby="driveConflictTitle"><h2 id="driveConflictTitle">同期エラー：編集が競合しました</h2><p id="driveConflictText"></p><form method="dialog"><button id="driveKeep" value="keep" autofocus>この端末の編集を別のメモに残す</button><button value="discard">この端末の編集を破棄する</button></form></dialog>
 <dialog id="lineMenu"><h2 id="lineHeading"></h2><button id="selectLine">この行を選択</button><button id="lineDate">日付・時刻を挿入</button><button id="lineTrim">空白をトリム</button><button id="lineBlanks">連続空行を圧縮</button><form method="dialog"><button>閉じる</button></form></dialog>
 <script>
 (() => {
@@ -46,11 +47,12 @@ dialog{border:1px solid var(--border);border-radius:12px;padding:18px;max-width:
 const byId = id => document.getElementById(id);
 const memo = byId('memo'), gutter = byId('gutter'), tabs = byId('tabs'), lineMenu = byId('lineMenu');
 const key = 'sugumemo.web.v1';
-let notes = [{text:'', locked:false}], current = 0;
+let notes = [{text:'', locked:false,placeholder:true}], removedNotes = [], current = 0;
 try {
   const saved = JSON.parse(localStorage.getItem(key));
   if (saved?.notes?.length && saved.notes.every(note => typeof note.text === 'string')) {
     notes = saved.notes;
+    if (Array.isArray(saved.removedNotes)) removedNotes = saved.removedNotes;
     if (Number.isInteger(saved.current) && saved.current >= 0 && saved.current < notes.length) current = saved.current;
   }
 } catch { byId('storage').textContent = 'ブラウザー保存を確認できません'; }
@@ -60,7 +62,7 @@ const title = (note, i) => {
   return name.length ? name.slice(0,20).join('') + (name.length > 20 ? '…' : '') : 'メモ ' + (i+1);
 };
 function save() {
-  try { localStorage.setItem(key, JSON.stringify({notes,current})); return true; }
+  try { localStorage.setItem(key, JSON.stringify({notes,removedNotes,current})); return true; }
   catch { byId('storage').textContent = '保存できません'; return false; }
 }
 let messageTimer;
@@ -87,12 +89,15 @@ function drawTabs() {
     const choose = button((note.locked ? '🔒 ' : '') + (note.drive ? '☁ ' : '') + name, () => openMemo(i));
     if (i === current) choose.setAttribute('aria-current','true');
     const close = button('×', () => {
-      if (notes.length === 1 || note.locked || note.drive || (note.text && !confirm('「' + name + '」のメモを削除しますか？'))) return;
+      if (notes.length === 1 || note.locked) return;
+      const destination = note.drive ? '（Google Drive と同期している端末にも反映されます）' : '';
+      if ((note.text || note.drive) && !confirm('「' + name + '」のメモを削除しますか？' + destination)) return;
+      if (note.drive) removedNotes.push({...note,deleted:true});
       notes.splice(i,1);
       openMemo(i < current ? current-1 : Math.min(current,notes.length-1));
+      queueDrive();
     },name + ' を閉じる');
-    close.disabled = !!note.locked || !!note.drive || notes.length === 1;
-    if (note.drive) close.title = '閉じるには、このタブの同期を解除してください';
+    close.disabled = !!note.locked || notes.length === 1;
     item.append(choose,close);
     tabs.append(item);
   });
@@ -112,7 +117,7 @@ function openMemo(i,focus = true) {
   paintDrive();
   if (focus) memo.focus();
 }
-function add(text) { notes.push({text,locked:false}); openMemo(notes.length-1); }
+function add(text) { notes.push({text,locked:false}); openMemo(notes.length-1); queueDrive(); }
 const format = {
   trim: text => text.replace(/^[ \t　]+|[ \t　]+$/gm,''),
   blanks: text => {
@@ -242,26 +247,14 @@ function signInProblem(attempt, text, external = false) {
   clearTimeout(signInTimer);
   showDriveNotice(text,external);
 }
-const driveButton = byId('driveConnect'), syncButton = byId('driveToggle'), pullButton = byId('drivePull');
-let syncIndex = {ignored:{}, conflicts:{}};
-try {
-  const savedIndex = JSON.parse(localStorage.getItem('sugumemo.drive.v1'));
-  if (savedIndex?.ignored && savedIndex?.conflicts) syncIndex = savedIndex;
-} catch {}
-function storeSyncIndex() {
-  localStorage.setItem('sugumemo.drive.v1', JSON.stringify(syncIndex));
-}
+const driveButton = byId('driveConnect'), conflictDialog = byId('driveConflict');
+let driveRetry = false;
 function paintDrive() {
   const configured = location.origin === driveOrigin && Boolean(oauthClientId);
   driveButton.hidden = !configured;
   driveButton.textContent = driveSession ? 'Google 接続を解除' : 'Google Drive に接続';
   driveButton.disabled = Boolean(driveTask);
-  const linked = active().drive;
-  syncButton.hidden = !driveSession;
-  syncButton.disabled = Boolean(driveTask) || Boolean(linked && linked.account !== driveSession?.account);
-  syncButton.textContent = linked ? 'このタブの同期を解除' : 'このタブを同期';
-  pullButton.hidden = !driveSession;
-  pullButton.disabled = Boolean(driveTask);
+
 }
 async function driveRequest(path, options = {}) {
   if (!driveSession) throw Error('Google Drive に接続してください');
@@ -294,15 +287,18 @@ async function listRevisions() {
     const result = await driveRequest('/drive/v3/files?' + params);
     for (const file of result.files || []) {
       const props = file.appProperties;
-      if (props && uuid.test(props.note) && uuid.test(props.revision) && (!props.parent || uuid.test(props.parent)))
-        files.set(props.revision,{file:file.id,note:props.note,revision:props.revision,parent:props.parent || ''});
+      if (props && uuid.test(props.note) && uuid.test(props.revision) &&
+          (!props.parent || uuid.test(props.parent)) && (!props.merge || uuid.test(props.merge))) {
+        files.set(props.revision,{file:file.id,note:props.note,revision:props.revision,
+          parent:props.parent || '',merge:props.merge || ''});
+      }
     }
     pageToken = result.nextPageToken;
   } while (pageToken);
   return [...files.values()];
 }
 function revisionHeads(revisions) {
-  const parents = new Set(revisions.filter(item => item.parent).map(item => item.note + '/' + item.parent));
+  const parents = new Set(revisions.flatMap(item => [item.parent,item.merge].filter(Boolean).map(id => item.note + '/' + id)));
   const notes = new Map();
   for (const version of revisions) {
     if (parents.has(version.note + '/' + version.revision)) continue;
@@ -314,7 +310,8 @@ function revisionHeads(revisions) {
 async function readRevision(version) {
   const body = await driveRequest('/drive/v3/files/' + encodeURIComponent(version.file) + '?alt=media');
   if (body.format !== 'sugumemo-v1' || body.note !== version.note || body.revision !== version.revision ||
-      typeof body.locked !== 'boolean' || typeof body.text !== 'string' || body.text.length > MAX_SYNC_TEXT)
+      typeof body.locked !== 'boolean' || typeof body.text !== 'string' || body.text.length > MAX_SYNC_TEXT ||
+      (body.deleted !== undefined && typeof body.deleted !== 'boolean'))
     throw Error('同期データを読み込めませんでした');
   return body;
 }
@@ -325,6 +322,7 @@ async function writeRevision(version) {
     appProperties:{format:'sugumemo-v1',note:version.note,revision:version.revision}
   };
   if (version.parent) metadata.appProperties.parent = version.parent;
+  if (version.merge) metadata.appProperties.merge = version.merge;
   const multipart = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
     JSON.stringify(metadata) + '\r\n--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
     JSON.stringify(version) + '\r\n--' + boundary + '--\r\n';
@@ -332,109 +330,188 @@ async function writeRevision(version) {
     method:'POST', headers:{'Content-Type':'multipart/related; boundary=' + boundary},body:multipart
   });
 }
-function sameMemo(note, snapshot) {
-  return snapshot && note.text === snapshot.text && Boolean(note.locked) === snapshot.locked;
+function snapshot(note) {
+  return {text:note.text,locked:Boolean(note.locked),deleted:Boolean(note.deleted)};
+}
+function sameMemo(note, base) {
+  return base && note.text === base.text && Boolean(note.locked) === base.locked &&
+    Boolean(note.deleted) === Boolean(base.deleted);
 }
 function linkedMemo(body, account) {
-  return {
-    text:body.text,locked:body.locked,drive:{account,id:body.note,head:body.revision,
-      base:{text:body.text,locked:body.locked}}
-  };
+  return {...snapshot(body),drive:{account,id:body.note,head:body.revision,base:snapshot(body)}};
+}
+function removeLocal(note) {
+  const index = notes.indexOf(note);
+  if (index !== -1) {
+    notes.splice(index,1);
+    if (!notes.length) notes.push({text:'',locked:false,placeholder:true});
+    current = Math.max(0,Math.min(current - (index < current ? 1 : 0),notes.length - 1));
+  }
+  const removed = removedNotes.indexOf(note);
+  if (removed !== -1) removedNotes.splice(removed,1);
+}
+function renderSyncedNotes() {
+  if (memo.value !== active().text || memo.readOnly !== Boolean(active().locked)) openMemo(current,false);
+  else drawTabs();
 }
 function acceptRevision(note, body) {
-  note.text = body.text;
-  note.locked = body.locked;
+  const wasRemoved = Boolean(note.deleted);
+  Object.assign(note,snapshot(body));
   note.drive.head = body.revision;
-  note.drive.base = {text:body.text,locked:body.locked};
-}
-function storeConflict(account, body) {
-  const key = account + '/' + body.revision;
-  if (syncIndex.conflicts[key]) return;
-  notes.push({text:'競合コピー\n\n' + body.text,locked:false});
-  if (!save()) {
-    notes.pop();
-    throw Error('競合コピーをブラウザーに保存できません');
+  note.drive.base = snapshot(body);
+  if (body.deleted) removeLocal(note);
+  else if (wasRemoved) {
+    removeLocal(note);
+    notes.push(note);
   }
-  syncIndex.conflicts[key] = true;
-  storeSyncIndex();
+  save();
+  renderSyncedNotes();
+}
+function chooseConflict(note, body) {
+  if (document.hidden || document.querySelector('dialog[open]')) return Promise.resolve('defer');
+  const name = title(note, Math.max(0,notes.indexOf(note)));
+  byId('driveConflictText').textContent = '「' + name + '」に別の端末での変更があります。' +
+    (body.deleted ? '別の端末ではこのメモが削除されています。' : '') +
+    'この端末での変更を破棄しますか？';
+  byId('driveKeep').textContent = note.deleted ? 'あとで決める' : 'この端末の編集を別のメモに残す';
+  return new Promise(resolve => {
+    conflictDialog.returnValue = '';
+    conflictDialog.addEventListener('close',() => resolve(conflictDialog.returnValue || 'defer'),{once:true});
+    conflictDialog.showModal();
+  });
+}
+async function sendRevision(link, body, known) {
+  const version = link.pending || {
+    format:'sugumemo-v1',note:link.id,revision:crypto.randomUUID(),parent:link.head,...snapshot(body)
+  };
+  if (!link.pending) {
+    link.pending = version;
+    if (!save()) { delete link.pending; throw Error('同期前にメモを保存できません'); }
+  }
+  if (!known.has(version.revision)) await writeRevision(version);
+  link.head = version.revision;
+  link.base = snapshot(version);
+  delete link.pending;
+  save();
+  return version;
 }
 async function reconcileDrive() {
   const account = driveSession.account;
   const revisions = await listRevisions();
   const known = new Map(revisions.map(item => [item.revision,item]));
-  const descendsFrom = (version, root) => {
-    for (let depth = 0; version?.parent && depth < revisions.length; depth++) {
-      if (version.parent === root) return true;
-      version = known.get(version.parent);
+  function descendsFrom(version, root) {
+    const pending = [version], visited = new Set();
+    while (pending.length) {
+      const item = pending.pop();
+      if (!item || visited.has(item.revision)) continue;
+      visited.add(item.revision);
+      for (const id of [item.parent,item.merge]) {
+        if (!id) continue;
+        if (id === root) return true;
+        pending.push(known.get(id));
+      }
     }
     return false;
-  };
+  }
   const heads = revisionHeads(revisions);
-  for (const note of [...notes]) {
+  let deferred = false;
+  for (const note of [...notes,...removedNotes]) {
+    if (!notes.includes(note) && !removedNotes.includes(note)) continue;
+    if (!note.drive && !note.placeholder) note.drive = {account,id:crypto.randomUUID(),head:'',base:null};
     const link = note.drive;
     if (!link || link.account !== account) continue;
-    const remote = heads.get(link.id) || [];
+    if (note.text.length > MAX_SYNC_TEXT) {
+      message('文字数の上限を超えたメモは、このブラウザーに保存しました');
+      continue;
+    }
+    const remote = (heads.get(link.id) || []).sort((a,b) => a.revision.localeCompare(b.revision));
     heads.delete(link.id);
-    if (link.pending) {
-      if (!known.has(link.pending.revision)) await writeRevision(link.pending);
-      link.head = link.pending.revision;
-      link.base = {text:link.pending.text,locked:link.pending.locked};
-      const parent = link.pending.parent;
+    if (link.pending && known.has(link.pending.revision)) await sendRevision(link,note,known);
+    const other = remote.filter(item => item.revision !== link.head &&
+      !descendsFrom(known.get(link.head),item.revision));
+    const next = other.find(item => descendsFrom(item,link.head)) || other[0];
+    if (next) {
+      const body = await readRevision(next);
+      const currentHead = remote.find(item => item.revision === link.head);
+      const sibling = Boolean(currentHead) || !descendsFrom(next,link.head);
+      if (sameMemo(note,body) && !sibling) {
+        delete link.pending;
+        acceptRevision(note,body);
+        continue;
+      }
+      if ((!sameMemo(note,link.base) || sibling) && !sameMemo(note,body)) {
+        const decision = await chooseConflict(note,body);
+        if (decision === 'defer' || (decision === 'keep' && note.deleted)) { deferred = true; continue; }
+        if (decision === 'keep' && !note.deleted) {
+          notes.push({text:note.text,locked:note.locked});
+          driveRetry = true;
+        }
+      }
       delete link.pending;
-      const oldHead = remote.findIndex(item => item.revision === parent);
-      if (oldHead !== -1) remote.splice(oldHead,1);
-      save();
+      if (sibling && link.head && known.has(link.head)) {
+        // Give both published branches a common successor with the chosen contents.
+        const version = {format:'sugumemo-v1',note:link.id,revision:crypto.randomUUID(),
+          parent:link.head,merge:next.revision,...snapshot(body)};
+        link.pending = version;
+        Object.assign(note,snapshot(body));
+        if (note.deleted) {
+          removeLocal(note);
+          removedNotes.push(note);
+        } else if (!notes.includes(note)) {
+          removeLocal(note);
+          notes.push(note);
+        }
+        if (!save()) throw Error('競合の解決結果を保存できません');
+        renderSyncedNotes();
+        await sendRevision(link,note,known);
+        if (note.deleted) removeLocal(note);
+      } else {
+        acceptRevision(note,body);
+      }
+      continue;
     }
-    const currentIsRemoteHead = remote.some(item => item.revision === link.head);
-    const preferred = !currentIsRemoteHead && remote.find(item => descendsFrom(item,link.head));
-    if (preferred && sameMemo(note,link.base)) {
-      const body = await readRevision(preferred);
-      if (sameMemo(note,link.base) && notes.includes(note)) acceptRevision(note,body);
-    }
-    for (const item of remote) {
-      if (item.revision === link.head || descendsFrom(known.get(link.head),item.revision) ||
-          syncIndex.conflicts[account + '/' + item.revision]) continue;
-      storeConflict(account,await readRevision(item));
-    }
-    if (!notes.includes(note) || note.drive !== link) continue;
-    if (!sameMemo(note,link.base)) {
-      if (note.text.length > MAX_SYNC_TEXT) throw Error('このメモは同期できる文字数を超えています');
-      link.pending = {format:'sugumemo-v1',note:link.id,revision:crypto.randomUUID(),parent:link.head,
-        text:note.text,locked:Boolean(note.locked)};
-      if (!save()) { delete link.pending; throw Error('同期前にメモを保存できません'); }
-      await writeRevision(link.pending);
-      link.head = link.pending.revision;
-      link.base = {text:link.pending.text,locked:link.pending.locked};
-      delete link.pending;
-      save();
-    }
+    if (link.pending || !sameMemo(note,link.base)) {
+      const version = await sendRevision(link,note,known);
+      // A newer edit may have arrived while the previous revision was uploading.
+      if (!sameMemo(note,version)) driveRetry = true;
+      else if (note.deleted) removeLocal(note);
+    } else if (note.deleted) removeLocal(note);
   }
-  for (const [id, versions] of heads) {
-    if (syncIndex.ignored[account + '/' + id] || notes.some(note => note.drive?.account === account && note.drive.id === id)) continue;
+  for (const versions of heads.values()) {
     versions.sort((a,b) => a.revision.localeCompare(b.revision));
-    notes.push(linkedMemo(await readRevision(versions[0]),account));
-    for (const version of versions.slice(1)) storeConflict(account,await readRevision(version));
+    const body = await readRevision(versions[0]);
+    if (!body.deleted) notes.push(linkedMemo(body,account));
+  }
+  if (notes.some(note => !note.placeholder)) {
+    for (const note of [...notes]) if (note.placeholder && !note.text) removeLocal(note);
   }
   save();
-  if (memo.value !== active().text || memo.readOnly !== Boolean(active().locked)) openMemo(current,false);
-  else drawTabs();
+  renderSyncedNotes();
+  return !deferred;
 }
 function runDrive() {
-  if (!driveSession || driveTask) return;
+  if (!driveSession?.account || driveTask || !navigator.onLine) return;
   const work = async () => {
-    if (!driveSession) return;
-    if (navigator.onLine === false) throw Error('オフラインのため、メモはこのブラウザーに保存しました');
-    await reconcileDrive();
-    message('Google Drive と同期しました');
+    if (await reconcileDrive()) showDriveNotice('');
+    else showDriveNotice('同期エラー：競合したメモの同期を保留しています。');
   };
-  driveTask = Promise.resolve().then(work).catch(error => message(error.message)).finally(() => {
+  driveTask = Promise.resolve().then(work).catch(error => showDriveNotice(error.message)).finally(() => {
     driveTask = null;
     paintDrive();
+    if (driveRetry) {
+      driveRetry = false;
+      queueDrive();
+    }
   });
   paintDrive();
 }
 function queueDrive() {
-  if (!driveSession || active().drive?.account !== driveSession.account) return;
+  if (active().placeholder && (active().text || active().locked)) {
+    delete active().placeholder;
+    save();
+  }
+  if (!driveSession?.account) return;
+  if (driveTask) { driveRetry = true; return; }
   clearTimeout(driveTimer);
   driveTimer = setTimeout(runDrive,1500);
 }
@@ -500,26 +577,7 @@ driveButton.onclick = () => {
     signInProblem(attempt,'Google のログインを開始できませんでした。通常のブラウザーで開いてお試しください。',true);
   }
 };
-syncButton.onclick = () => {
-  if (!driveSession || driveTask) return;
-  const note = active(), account = driveSession.account;
-  if (note.drive) {
-    if (note.drive.account !== account) return;
-    if (!confirm('このタブの同期を解除しますか？ Google Drive に保存済みのコピーは残ります。')) return;
-    syncIndex.ignored[account + '/' + note.drive.id] = true;
-    storeSyncIndex();
-    delete note.drive;
-    save();
-    drawTabs();
-    paintDrive();
-    return;
-  }
-  note.drive = {account,id:crypto.randomUUID(),head:'',base:null};
-  if (!save()) { delete note.drive; message('同期前にメモを保存できません'); return; }
-  drawTabs();
-  runDrive();
-};
-pullButton.onclick = runDrive;
+setInterval(() => { if (!document.hidden) runDrive(); }, 20000);
 window.addEventListener('online',runDrive);
 document.addEventListener('visibilitychange',() => { if (!document.hidden) runDrive(); });
 if (location.origin === driveOrigin && oauthClientId) {
