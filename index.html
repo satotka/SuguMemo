@@ -41,6 +41,7 @@ dialog{border:1px solid var(--border);border-radius:12px;padding:18px;max-width:
 </main>
 <dialog id="lineMenu"><h2 id="lineHeading"></h2><button id="selectLine">この行を選択</button><button id="lineDate">日付・時刻を挿入</button><button id="lineTrim">空白をトリム</button><button id="lineBlanks">連続空行を圧縮</button><form method="dialog"><button>閉じる</button></form></dialog>
 <script>
+(() => {
 'use strict';
 const byId = id => document.getElementById(id);
 const memo = byId('memo'), gutter = byId('gutter'), tabs = byId('tabs'), lineMenu = byId('lineMenu');
@@ -83,12 +84,12 @@ function drawTabs() {
     const item = document.createElement('div');
     item.className = i === current ? 'tab active' : 'tab';
     const name = title(note,i);
-    const choose = button((note.locked ? '🔒 ' : '') + (note.drive ? '☁ ' : '') + name, () => open(i));
+    const choose = button((note.locked ? '🔒 ' : '') + (note.drive ? '☁ ' : '') + name, () => openMemo(i));
     if (i === current) choose.setAttribute('aria-current','true');
     const close = button('×', () => {
       if (notes.length === 1 || note.locked || note.drive || (note.text && !confirm('「' + name + '」のメモを削除しますか？'))) return;
       notes.splice(i,1);
-      open(i < current ? current-1 : Math.min(current,notes.length-1));
+      openMemo(i < current ? current-1 : Math.min(current,notes.length-1));
     },name + ' を閉じる');
     close.disabled = !!note.locked || !!note.drive || notes.length === 1;
     if (note.drive) close.title = '閉じるには、このタブの同期を解除してください';
@@ -98,7 +99,7 @@ function drawTabs() {
   tabs.append(button('＋', () => add(''), '新しいメモ'));
   tabs.scrollLeft = tabScroll;
 }
-function open(i,focus = true) {
+function openMemo(i,focus = true) {
   current = i;
   memo.value = active().text;
   memo.readOnly = !!active().locked;
@@ -111,7 +112,7 @@ function open(i,focus = true) {
   paintDrive();
   if (focus) memo.focus();
 }
-function add(text) { notes.push({text,locked:false}); open(notes.length-1); }
+function add(text) { notes.push({text,locked:false}); openMemo(notes.length-1); }
 const format = {
   trim: text => text.replace(/^[ \t　]+|[ \t　]+$/gm,''),
   blanks: text => {
@@ -209,7 +210,7 @@ byId('lineDate').onclick = () => {
   const date = now.getFullYear() + '/' + two(now.getMonth()+1) + '/' + two(now.getDate());
   replace(rowRange[0],rowRange[0],date + ' ' + two(now.getHours()) + ':' + two(now.getMinutes()) + (rowRange[0] < rowRange[1] ? ' ' : ''));
 };
-byId('protect').onclick = () => { active().locked = !active().locked; open(current); queueDrive(); };
+byId('protect').onclick = () => { active().locked = !active().locked; openMemo(current); queueDrive(); };
 byId('feedback').onclick = () => {
   const heading = 'すぐメモ Web版の修正・機能追加要望\n\n変更してほしいこと：';
   add(heading + '\n\n現在の動作（不具合の場合、再現手順も）：\n\n期待する動作：\n\n入力例（任意）：\n');
@@ -415,7 +416,7 @@ async function reconcileDrive() {
     for (const version of versions.slice(1)) storeConflict(account,await readRevision(version));
   }
   save();
-  if (memo.value !== active().text || memo.readOnly !== Boolean(active().locked)) open(current,false);
+  if (memo.value !== active().text || memo.readOnly !== Boolean(active().locked)) openMemo(current,false);
   else drawTabs();
 }
 function runDrive() {
@@ -532,6 +533,7 @@ if (location.origin === driveOrigin && oauthClientId) {
   };
   document.head.append(script);
 }
-open(current);
+openMemo(current);
+})();
 </script>
 </html>
